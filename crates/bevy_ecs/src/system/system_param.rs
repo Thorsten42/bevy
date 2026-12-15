@@ -669,21 +669,103 @@ macro_rules! impl_param_set {
 
 all_tuples_enumerated!(impl_param_set, 1, 8, P, p);
 
+/// The state of a [`Res`] or [`ResMut`] parameter: the resource's component and where it was
+/// last found.
+#[doc(hidden)]
+pub struct ResState {
+    component_id: ComponentId,
+    cached: Option<CachedResource>,
+}
+
+/// Where a resource's value sat when a parameter last looked it up.
+#[derive(Clone, Copy)]
+struct CachedResource {
+    /// The position of the component's sparse set in [`SparseSets`](crate::storage::SparseSets).
+    set: usize,
+    /// The resource entity's row in that set.
+    row: crate::storage::TableRow,
+    /// The set's row-change counter at the lookup. While it stands still, `row` is the same row.
+    version: u64,
+}
+
+/// A resource's value and ticks, through the parameter's cache when the storage has not changed.
+///
+/// # Safety
+/// The caller has access to the resource of `state.component_id` in `world`, and `state` was
+/// initialized for this world.
+#[inline]
+unsafe fn fetch_resource<'w>(
+    state: &mut ResState,
+    world: UnsafeWorldCell<'w>,
+) -> Option<(
+    bevy_ptr::Ptr<'w>,
+    crate::change_detection::ComponentTickCells<'w>,
+)> {
+    if let Some(cached) = state.cached {
+        // SAFETY: `cached.set` came from `dense_index_of` on this world's sets, which never shrink.
+        let set = unsafe { world.storages().sparse_sets.get_at_dense_index(cached.set) };
+        if set.version() == cached.version {
+            // SAFETY: the set's rows have not changed since `cached.row` was read from it.
+            return Some(unsafe { set.get_with_ticks_at(cached.row) });
+        }
+    }
+    // SAFETY: the caller's contract
+    unsafe { fetch_resource_slow(state, world) }
+}
+
+/// The full lookup, which fills the cache.
+///
+/// # Safety
+/// As [`fetch_resource`].
+#[cold]
+#[inline(never)]
+unsafe fn fetch_resource_slow<'w>(
+    state: &mut ResState,
+    world: UnsafeWorldCell<'w>,
+) -> Option<(
+    bevy_ptr::Ptr<'w>,
+    crate::change_detection::ComponentTickCells<'w>,
+)> {
+    state.cached = None;
+    let component_id = state.component_id;
+    let entity = world.resource_entities().get(component_id)?;
+    world.get_entity(entity).ok()?;
+    let info = world.components().get_info(component_id)?;
+    if info.storage_type() != crate::component::StorageType::SparseSet {
+        return world.get_resource_with_ticks(component_id);
+    }
+    let sets = &world.storages().sparse_sets;
+    let set_index = sets.dense_index_of(component_id)?;
+    // SAFETY: `set_index` was just read from `sets`.
+    let set = unsafe { sets.get_at_dense_index(set_index) };
+    let row = set.row_of(entity)?;
+    state.cached = Some(CachedResource {
+        set: set_index,
+        row,
+        version: set.version(),
+    });
+    // SAFETY: `row` was just read from `set`.
+    Some(unsafe { set.get_with_ticks_at(row) })
+}
+
 // SAFETY: Res only reads a single World resource
 unsafe impl<'a, T: Resource> ReadOnlySystemParam for Res<'a, T> {}
 
 // SAFETY: Res ComponentId access is applied to SystemMeta. If this Res
 // conflicts with any prior access, a panic will occur.
 unsafe impl<'a, T: Resource> SystemParam for Res<'a, T> {
-    type State = ComponentId;
+    type State = ResState;
     type Item<'w, 's> = Res<'w, T>;
 
     fn init_state(world: &mut World) -> Self::State {
-        world.components_registrator().register_component::<T>()
+        ResState {
+            component_id: world.components_registrator().register_component::<T>(),
+            cached: None,
+        }
     }
 
     fn init_access(
-        &component_id: &Self::State,
+        &ResState { component_id, .. }: &Self::State,
         system_meta: &mut SystemMeta,
         system_access: &mut SystemAccess,
         world: &mut World,
@@ -704,12 +786,12 @@ unsafe impl<'a, T: Resource> SystemParam for Res<'a, T> {
 
     #[inline]
     unsafe fn get_param<'w, 's>(
-        &mut component_id: &'s mut Self::State,
+        state: &'s mut Self::State,
         system_meta: &SystemMeta,
         world: UnsafeWorldCell<'w>,
         change_tick: Tick,
     ) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
-        let (ptr, ticks) = world.get_resource_with_ticks(component_id).ok_or_else(|| {
+        let (ptr, ticks) = fetch_resource(state, world).ok_or_else(|| {
             SystemParamValidationError::invalid::<Self>("Resource does not exist")
         })?;
         Ok(Res {
@@ -728,15 +810,18 @@ unsafe impl<'a, T: Resource> SystemParam for Res<'a, T> {
 // SAFETY: Res ComponentId access is applied to SystemMeta. If this Res
 // conflicts with any prior access, a panic will occur.
 unsafe impl<'a, T: Resource<Mutability = Mutable>> SystemParam for ResMut<'a, T> {
-    type State = ComponentId;
+    type State = ResState;
     type Item<'w, 's> = ResMut<'w, T>;
 
     fn init_state(world: &mut World) -> Self::State {
-        world.components_registrator().register_component::<T>()
+        ResState {
+            component_id: world.components_registrator().register_component::<T>(),
+            cached: None,
+        }
     }
 
     fn init_access(
-        &component_id: &Self::State,
+        &ResState { component_id, .. }: &Self::State,
         system_meta: &mut SystemMeta,
         system_access: &mut SystemAccess,
         world: &mut World,
@@ -757,20 +842,21 @@ unsafe impl<'a, T: Resource<Mutability = Mutable>> SystemParam for ResMut<'a, T>
 
     #[inline]
     unsafe fn get_param<'w, 's>(
-        &mut component_id: &'s mut Self::State,
+        state: &'s mut Self::State,
         system_meta: &SystemMeta,
         world: UnsafeWorldCell<'w>,
         change_tick: Tick,
     ) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
-        let value = world.get_resource_mut_by_id(component_id).ok_or_else(|| {
+        world.assert_allows_mutable_access();
+        let (ptr, ticks) = fetch_resource(state, world).ok_or_else(|| {
             SystemParamValidationError::invalid::<Self>("Resource does not exist")
         })?;
         Ok(ResMut {
-            value: value.value.deref_mut::<T>(),
+            value: ptr.assert_unique().deref_mut::<T>(),
             ticks: ComponentTicksMut {
-                added: value.ticks.added,
-                changed: value.ticks.changed,
-                changed_by: value.ticks.changed_by,
+                added: ticks.added.deref_mut(),
+                changed: ticks.changed.deref_mut(),
+                changed_by: ticks.changed_by.map(|changed_by| changed_by.deref_mut()),
                 last_run: system_meta.last_run,
                 this_run: change_tick,
                 summary_tick: None,

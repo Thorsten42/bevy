@@ -165,9 +165,47 @@ pub struct ComponentSparseSet {
     #[cfg(debug_assertions)]
     entities: Vec<Entity>,
     sparse: SparseArray<EntityIndex, TableRow>,
+    /// Counts the changes that add, remove or move a row. While it stands still, a row's value and
+    /// tick pointers stay valid, which is what a cached resource lookup checks.
+    version: u64,
 }
 
 impl ComponentSparseSet {
+    /// A counter that moves whenever a row is added, removed or moved.
+    #[inline]
+    pub(crate) fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The value and tick cells of the row at `dense_index`.
+    ///
+    /// # Safety
+    /// `dense_index` must be a row of this set.
+    #[inline]
+    pub(crate) unsafe fn get_with_ticks_at(
+        &self,
+        dense_index: TableRow,
+    ) -> (Ptr<'_>, ComponentTickCells<'_>) {
+        // SAFETY: the caller guarantees the row exists
+        unsafe {
+            (
+                self.dense.get_data_unchecked(dense_index),
+                ComponentTickCells {
+                    added: self.dense.get_added_tick_unchecked(dense_index),
+                    changed: self.dense.get_changed_tick_unchecked(dense_index),
+                    changed_by: self.dense.get_changed_by_unchecked(dense_index),
+                    summary_tick: self.dense.get_summary_tick(),
+                },
+            )
+        }
+    }
+
+    /// The row of `entity`, if it has one.
+    #[inline]
+    pub(crate) fn row_of(&self, entity: Entity) -> Option<TableRow> {
+        self.sparse.get(entity.index()).copied()
+    }
+
     /// Creates a new [`ComponentSparseSet`] with a given component type layout and
     /// initial `capacity`.
     pub(crate) fn new(component_info: &ComponentInfo, capacity: usize) -> Self {
@@ -176,6 +214,7 @@ impl ComponentSparseSet {
             dense: Column::with_capacity(component_info, entities.capacity()),
             entities,
             sparse: Default::default(),
+            version: 0,
         }
     }
 
@@ -185,6 +224,7 @@ impl ComponentSparseSet {
         unsafe { self.dense.clear(self.len()) };
         self.entities.clear();
         self.sparse.clear();
+        self.version = self.version.wrapping_add(1);
     }
 
     /// Returns the number of component values in the sparse set.
@@ -223,6 +263,7 @@ impl ComponentSparseSet {
         } else {
             let dense_index = self.entities.len();
             let capacity = self.entities.capacity();
+            self.version = self.version.wrapping_add(1);
 
             #[cfg(not(debug_assertions))]
             self.entities.push(entity.index());
@@ -370,6 +411,7 @@ impl ComponentSparseSet {
     /// it exists).
     #[must_use = "The returned pointer must be used to drop the removed component."]
     pub(crate) fn remove_and_forget(&mut self, entity: Entity) -> Option<OwningPtr<'_>> {
+        self.version = self.version.wrapping_add(1);
         self.sparse.remove(entity.index()).map(|dense_index| {
             #[cfg(debug_assertions)]
             assert_eq!(entity, self.entities[dense_index.index()]);
@@ -420,6 +462,7 @@ impl ComponentSparseSet {
     ///
     /// Returns `true` if `entity` had a component value in the sparse set.
     pub(crate) fn remove(&mut self, entity: Entity) -> bool {
+        self.version = self.version.wrapping_add(1);
         self.sparse
             .remove(entity.index())
             .map(|dense_index| {
@@ -577,6 +620,22 @@ macro_rules! impl_sparse_set {
                     // SAFETY: if the sparse index points to something in the dense vec, it exists
                     unsafe { self.dense.get_unchecked(dense_index.get()) }
                 })
+            }
+
+            /// The dense position of the value for `index`.
+            #[inline]
+            pub(crate) fn dense_index_of(&self, index: I) -> Option<usize> {
+                self.sparse.get(index).map(|dense_index| dense_index.get())
+            }
+
+            /// The value at a dense position.
+            ///
+            /// # Safety
+            /// `dense_index` must be in bounds.
+            #[inline]
+            pub(crate) unsafe fn get_at_dense_index(&self, dense_index: usize) -> &V {
+                // SAFETY: the caller guarantees the position is in bounds
+                unsafe { self.dense.get_unchecked(dense_index) }
             }
 
             /// Returns a mutable reference to the value for `index`.
@@ -805,6 +864,22 @@ impl SparseSets {
     #[inline]
     pub fn get(&self, component_id: ComponentId) -> Option<&ComponentSparseSet> {
         self.sets.get(component_id)
+    }
+
+    /// The position of a component's set in the dense list. It never changes once the set exists.
+    #[inline]
+    pub(crate) fn dense_index_of(&self, component_id: ComponentId) -> Option<usize> {
+        self.sets.dense_index_of(component_id)
+    }
+
+    /// The set at a position [`Self::dense_index_of`] returned.
+    ///
+    /// # Safety
+    /// `dense_index` must come from [`Self::dense_index_of`] on this collection.
+    #[inline]
+    pub(crate) unsafe fn get_at_dense_index(&self, dense_index: usize) -> &ComponentSparseSet {
+        // SAFETY: the caller guarantees the position exists; sets are never removed
+        unsafe { self.sets.get_at_dense_index(dense_index) }
     }
 
     /// Gets a mutable reference of [`ComponentSparseSet`] of a [`ComponentInfo`].
