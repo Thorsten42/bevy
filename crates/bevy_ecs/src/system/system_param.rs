@@ -966,9 +966,12 @@ unsafe impl<'a, T: Resource> SystemParam for Res<'a, T> {
         world: UnsafeWorldCell<'w>,
         change_tick: Tick,
     ) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
-        let (ptr, ticks) = world.get_resource_with_ticks(component_id).ok_or_else(|| {
-            SystemParamValidationError::invalid::<Self>("Resource does not exist")
-        })?;
+        // The storage type comes from `T`, so the lookup does not read `T`'s `ComponentInfo`.
+        let (ptr, ticks) = world
+            .get_typed_resource_with_ticks::<T>(component_id)
+            .ok_or_else(|| {
+                SystemParamValidationError::invalid::<Self>("Resource does not exist")
+            })?;
         Ok(Res {
             value: ptr.deref(),
             ticks: ComponentTicksRef {
@@ -1021,15 +1024,26 @@ unsafe impl<'a, T: Resource<Mutability = Mutable>> SystemParam for ResMut<'a, T>
         world: UnsafeWorldCell<'w>,
         change_tick: Tick,
     ) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
-        let value = world.get_resource_mut_by_id(component_id).ok_or_else(|| {
-            SystemParamValidationError::invalid::<Self>("Resource does not exist")
-        })?;
+        world.assert_allows_mutable_access();
+        // The storage type comes from `T`, so the lookup does not read `T`'s `ComponentInfo`.
+        // `T` is mutable by this impl's bound.
+        let (ptr, ticks) = world
+            .get_typed_resource_with_ticks::<T>(component_id)
+            .ok_or_else(|| {
+                SystemParamValidationError::invalid::<Self>("Resource does not exist")
+            })?;
         Ok(ResMut {
-            value: value.value.deref_mut::<T>(),
+            // SAFETY: Write access was registered in `init_access`
+            value: unsafe { ptr.assert_unique().deref_mut::<T>() },
             ticks: ComponentTicksMut {
-                added: value.ticks.added,
-                changed: value.ticks.changed,
-                changed_by: value.ticks.changed_by,
+                // SAFETY: Write access was registered in `init_access`
+                added: unsafe { ticks.added.as_mut_unchecked() },
+                // SAFETY: Write access was registered in `init_access`
+                changed: unsafe { ticks.changed.as_mut_unchecked() },
+                // SAFETY: Write access was registered in `init_access`
+                changed_by: ticks
+                    .changed_by
+                    .map(|changed_by| unsafe { changed_by.as_mut_unchecked() }),
                 last_run: system_meta.last_run,
                 this_run: change_tick,
                 summary_tick: None,
