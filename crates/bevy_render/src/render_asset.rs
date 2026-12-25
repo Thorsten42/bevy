@@ -144,6 +144,10 @@ impl<A: RenderAsset, AFTER: RenderAssetDependency + 'static> Plugin
                     ExtractSchedule,
                     extract_render_asset::<A>.in_set(AssetExtractionSystems),
                 );
+            render_app.add_systems(
+                Render,
+                retire_extracted_assets::<A>.in_set(RenderSystems::Cleanup),
+            );
             AFTER::register_system(
                 render_app,
                 prepare_assets::<A>.in_set(RenderSystems::PrepareAssets),
@@ -386,6 +390,18 @@ impl<A: RenderAsset> Default for PrepareNextFrameAssets<A> {
             assets: Default::default(),
         }
     }
+}
+
+/// Empties [`ExtractedAssets`] at the end of a [`Render`] run. Extraction empties it before the next
+/// frame anyway, but a [`Render`] run without an extraction before it would read this frame's IDs as
+/// new again: the mesh allocator would free every mesh added or modified this frame and allocate none
+/// of them, as [`prepare_assets`] has already taken their data.
+pub fn retire_extracted_assets<A: RenderAsset>(mut extracted_assets: ResMut<ExtractedAssets<A>>) {
+    let assets = &mut *extracted_assets;
+    assets.extracted.clear();
+    assets.removed.clear();
+    assets.modified.clear();
+    assets.added.clear();
 }
 
 /// This system prepares all assets of the corresponding [`RenderAsset::SourceAsset`] type

@@ -751,8 +751,9 @@ impl ElementClass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::create_dummy_device;
+    use crate::{render_asset::retire_extracted_assets, test_utils::create_dummy_device};
     use bevy_asset::{uuid::Uuid, RenderAssetUsages};
+    use bevy_ecs::system::RunSystemOnce;
     use bevy_mesh::PrimitiveTopology;
     use bevy_shape::Aabb3d;
     use glam::{Vec2, Vec3};
@@ -914,6 +915,42 @@ mod tests {
             "a modified mesh that wasn't re-extracted was not freed"
         );
         assert_eq!(mesh_allocator.slab_count(), 0);
+    }
+
+    /// A second `Render` run with no extraction before it must leave the meshes
+    /// of the frame alone, although their data is already taken.
+    #[test]
+    fn a_render_run_without_an_extraction_keeps_this_frames_meshes() {
+        let (render_device, render_queue) = create_dummy_device();
+        let settings = MeshAllocatorSettings::default();
+        let mut mesh_vertex_buffer_layouts = MeshVertexBufferLayouts::default();
+        let mut mesh_allocator = mesh_allocator(true);
+        let mesh_id = mesh_id(1);
+
+        let mut world = World::new();
+        world.insert_resource(modified_mesh(mesh_id, test_mesh()));
+
+        for run in ["with an extraction", "without one"] {
+            let mut extracted_meshes = world.resource_mut::<ExtractedAssets<RenderMesh>>();
+            mesh_allocator.free_meshes(&extracted_meshes);
+            mesh_allocator.allocate_meshes(
+                &settings,
+                &extracted_meshes,
+                &mut mesh_vertex_buffer_layouts,
+                &render_device,
+                &render_queue,
+            );
+            assert!(
+                mesh_allocator.mesh_vertex_slice(&mesh_id).is_some(),
+                "the run {run} lost the mesh"
+            );
+
+            // What `prepare_assets` does with the frame's meshes, then the end of the run.
+            extracted_meshes.extracted.clear();
+            world
+                .run_system_once(retire_extracted_assets::<RenderMesh>)
+                .unwrap();
+        }
     }
 
     /// `free_meshes` must release every class of allocation a mesh holds, not

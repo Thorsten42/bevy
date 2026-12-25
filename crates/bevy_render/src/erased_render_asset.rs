@@ -133,6 +133,10 @@ impl<A: ErasedRenderAsset, AFTER: ErasedRenderAssetDependency + 'static> Plugin
                     ExtractSchedule,
                     extract_erased_render_asset::<A>.in_set(AssetExtractionSystems),
                 );
+            render_app.add_systems(
+                Render,
+                retire_extracted_erased_assets::<A>.in_set(RenderSystems::Cleanup),
+            );
             AFTER::register_system(
                 render_app,
                 prepare_erased_assets::<A>.in_set(RenderSystems::PrepareAssets),
@@ -362,6 +366,19 @@ impl<A: ErasedRenderAsset> Default for PrepareNextFrameAssets<A> {
             assets: Default::default(),
         }
     }
+}
+
+/// Empties [`ExtractedAssets`] at the end of a [`Render`] run, as
+/// [`retire_extracted_assets`](crate::render_asset::retire_extracted_assets) does for a
+/// [`RenderAsset`](crate::render_asset::RenderAsset).
+pub fn retire_extracted_erased_assets<A: ErasedRenderAsset>(
+    mut extracted_assets: ResMut<ExtractedAssets<A>>,
+) {
+    let assets = &mut *extracted_assets;
+    assets.extracted.clear();
+    assets.removed.clear();
+    assets.modified.clear();
+    assets.added.clear();
 }
 
 /// This system prepares all assets of the corresponding [`ErasedRenderAsset::SourceAsset`] type
