@@ -12,7 +12,9 @@ use bevy_ecs::{
 };
 use bevy_log::warn;
 use bevy_mesh::Indices;
+use bevy_platform::collections::HashMap;
 use bevy_shape::{Aabb2d, BoundingVolume};
+use core::ops::Range;
 use glam::Vec4;
 use wgpu::{BufferUsages, DownlevelFlags, COPY_BUFFER_ALIGNMENT};
 
@@ -48,6 +50,20 @@ pub struct MeshAllocator {
     /// Holds all buffers and offset allocators.
     #[deref]
     slab_allocator: SlabAllocator<MeshSlabItem>,
+
+    /// For each allocated mesh, its slabs and the range of each class of its
+    /// data within them.
+    ///
+    /// Everything here can be derived from the slab allocator, which remains
+    /// the source of truth. A draw needs the slabs and the vertex and index
+    /// ranges of its mesh, which is up to six lookups in
+    /// [`SlabAllocator::key_to_slab`] and two in a slab's allocation table;
+    /// this table answers each of those with one lookup. A range never moves
+    /// while its mesh stays allocated (a slab that grows keeps its offsets),
+    /// so an entry changes only in [`MeshAllocator::allocate_meshes`] and
+    /// [`MeshAllocator::free_meshes`], which are the only places that
+    /// allocate and free.
+    places: HashMap<AssetId<Mesh>, MeshPlace>,
 
     /// Whether we can pack multiple vertex arrays into a single slab on this
     /// platform.
@@ -132,6 +148,19 @@ impl Slab<MeshSlabItem> {
     pub fn element_class(&self) -> ElementClass {
         self.element_layout().class
     }
+}
+
+/// Where the data of one mesh lies: its slabs, and the range of each class of
+/// its data within them, in elements. A range is `None` if the mesh has no
+/// data of that class or the data isn't on the GPU.
+#[derive(Clone, Default)]
+struct MeshPlace {
+    slabs: MeshSlabs,
+    vertex: Option<Range<u32>>,
+    index: Option<Range<u32>>,
+    metadata: Option<Range<u32>>,
+    #[cfg(feature = "morph")]
+    morph_target: Option<Range<u32>>,
 }
 
 /// The handle used to retrieve a single mesh allocation.
@@ -239,6 +268,7 @@ impl FromWorld for MeshAllocator {
 
         Self {
             slab_allocator,
+            places: HashMap::default(),
             general_vertex_slabs_supported,
         }
     }
@@ -276,10 +306,8 @@ impl MeshAllocator {
     ///
     /// If the mesh wasn't allocated, returns None.
     pub fn mesh_metadata_slice(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshBufferSlice<'_>> {
-        self.slab_allocation_slice(
-            &MeshAllocationKey::new(*mesh_id, ElementClass::Metadata),
-            *self.mesh_id_to_metadata_slab(mesh_id)?,
-        )
+        let place = self.places.get(mesh_id)?;
+        self.slice_in_slab(place.slabs.metadata_slab_id?, place.metadata.as_ref()?)
     }
 
     /// Meshes that had the buffer under their vertex or index data replaced this frame by a slab
@@ -307,10 +335,38 @@ impl MeshAllocator {
     ///
     /// If the mesh wasn't allocated, returns None.
     pub fn mesh_vertex_slice(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshBufferSlice<'_>> {
-        self.slab_allocation_slice(
-            &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
-            *self.mesh_id_to_vertex_slab(mesh_id)?,
-        )
+        let place = self.places.get(mesh_id)?;
+        self.slice_in_slab(place.slabs.vertex_slab_id, place.vertex.as_ref()?)
+    }
+
+    /// Returns what [`Self::mesh_vertex_slice`] and [`Self::mesh_index_slice`]
+    /// return for the mesh with the given ID, with one lookup of the mesh.
+    ///
+    /// If the vertex data wasn't allocated, returns None.
+    pub fn mesh_vertex_and_index_slices(
+        &self,
+        mesh_id: &AssetId<Mesh>,
+    ) -> Option<(MeshBufferSlice<'_>, Option<MeshBufferSlice<'_>>)> {
+        let place = self.places.get(mesh_id)?;
+        let vertex = self.slice_in_slab(place.slabs.vertex_slab_id, place.vertex.as_ref()?)?;
+        let index = match (place.slabs.index_slab_id, place.index.as_ref()) {
+            (Some(slab_id), Some(range)) => self.slice_in_slab(slab_id, range),
+            _ => None,
+        };
+        Some((vertex, index))
+    }
+
+    /// The slice of the buffer of the slab with the given ID that covers
+    /// `range`, if the slab has a buffer.
+    fn slice_in_slab(
+        &self,
+        slab_id: MeshSlabId,
+        range: &Range<u32>,
+    ) -> Option<MeshBufferSlice<'_>> {
+        Some(MeshBufferSlice::new(
+            self.buffer_for_slab(slab_id)?,
+            range.clone(),
+        ))
     }
 
     /// Returns the buffer and range within that buffer of the index data for
@@ -318,10 +374,8 @@ impl MeshAllocator {
     ///
     /// If the mesh has no index data or wasn't allocated, returns None.
     pub fn mesh_index_slice(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshBufferSlice<'_>> {
-        self.slab_allocation_slice(
-            &MeshAllocationKey::new(*mesh_id, ElementClass::Index),
-            *self.mesh_id_to_index_slab(mesh_id)?,
-        )
+        let place = self.places.get(mesh_id)?;
+        self.slice_in_slab(place.slabs.index_slab_id?, place.index.as_ref()?)
     }
 
     /// Returns the buffer and range within that buffer of the morph target data
@@ -330,9 +384,10 @@ impl MeshAllocator {
     /// If the mesh has no morph target data or wasn't allocated, returns None.
     #[cfg(feature = "morph")]
     pub fn mesh_morph_target_slice(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshBufferSlice<'_>> {
-        self.slab_allocation_slice(
-            &MeshAllocationKey::new(*mesh_id, ElementClass::MorphTarget),
-            *self.mesh_id_to_morph_target_slab(mesh_id)?,
+        let place = self.places.get(mesh_id)?;
+        self.slice_in_slab(
+            place.slabs.morph_target_slab_id?,
+            place.morph_target.as_ref()?,
         )
     }
 
@@ -343,12 +398,32 @@ impl MeshAllocator {
     /// index buffer, the corresponding element in the returned tuple will be
     /// None.
     pub fn mesh_slabs(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshSlabs> {
-        Some(MeshSlabs {
+        self.places.get(mesh_id).map(|place| place.slabs)
+    }
+
+    /// Works out where the data of the mesh with the given ID lies, from the
+    /// slab allocator's own tables.
+    ///
+    /// If the mesh has no vertex slab, returns None.
+    fn place_of(&self, mesh_id: &AssetId<Mesh>) -> Option<MeshPlace> {
+        let slabs = MeshSlabs {
             vertex_slab_id: self.mesh_id_to_vertex_slab(mesh_id).cloned()?,
             index_slab_id: self.mesh_id_to_index_slab(mesh_id).cloned(),
             metadata_slab_id: self.mesh_id_to_metadata_slab(mesh_id).cloned(),
             #[cfg(feature = "morph")]
             morph_target_slab_id: self.mesh_id_to_morph_target_slab(mesh_id).cloned(),
+        };
+        let range = |class, slab_id: Option<MeshSlabId>| {
+            self.slab_allocation_slice(&MeshAllocationKey::new(*mesh_id, class), slab_id?)
+                .map(|slice| slice.range)
+        };
+        Some(MeshPlace {
+            slabs,
+            vertex: range(ElementClass::Vertex, Some(slabs.vertex_slab_id)),
+            index: range(ElementClass::Index, slabs.index_slab_id),
+            metadata: range(ElementClass::Metadata, slabs.metadata_slab_id),
+            #[cfg(feature = "morph")]
+            morph_target: range(ElementClass::MorphTarget, slabs.morph_target_slab_id),
         })
     }
 
@@ -510,6 +585,19 @@ impl MeshAllocator {
             #[cfg(feature = "morph")]
             self.copy_mesh_morph_target_data(mesh_id, mesh, render_device, render_queue);
         }
+
+        // Note where each of those meshes lies now. All of this frame's slabs
+        // have their buffers by now, and the data is resident.
+        for (mesh_id, _) in &extracted_meshes.extracted {
+            match self.place_of(mesh_id) {
+                Some(place) => {
+                    self.places.insert(*mesh_id, place);
+                }
+                None => {
+                    self.places.remove(mesh_id);
+                }
+            }
+        }
     }
 
     /// Copies vertex array data from a mesh into the appropriate spot in the
@@ -653,6 +741,15 @@ impl MeshAllocator {
         }
 
         deallocation_stage.commit();
+
+        for mesh_id in extracted_meshes
+            .removed
+            .iter()
+            .chain(extracted_meshes.modified.iter())
+            .chain(extracted_meshes.added.iter())
+        {
+            self.places.remove(mesh_id);
+        }
     }
 }
 
@@ -792,6 +889,7 @@ mod tests {
     fn mesh_allocator(general_vertex_slabs_supported: bool) -> MeshAllocator {
         MeshAllocator {
             slab_allocator: SlabAllocator::new(),
+            places: HashMap::default(),
             general_vertex_slabs_supported,
         }
     }

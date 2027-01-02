@@ -579,6 +579,20 @@ where
     phantom: PhantomData<I>,
 }
 
+impl<'a, I> SlabAllocationBufferSlice<'a, I>
+where
+    I: SlabItem,
+{
+    /// Creates the slice of `buffer` that covers `range`, which is in elements.
+    pub(crate) fn new(buffer: &'a Buffer, range: Range<u32>) -> Self {
+        Self {
+            buffer,
+            range,
+            phantom: PhantomData,
+        }
+    }
+}
+
 /// Holds information about a slab that's scheduled to be allocated or
 /// reallocated.
 #[derive(Default)]

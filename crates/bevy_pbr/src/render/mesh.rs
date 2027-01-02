@@ -4713,7 +4713,9 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
         let Some(gpu_mesh) = meshes.get(mesh_asset_id) else {
             return RenderCommandResult::Skip;
         };
-        let Some(vertex_buffer_slice) = mesh_allocator.mesh_vertex_slice(&mesh_asset_id) else {
+        let Some((vertex_buffer_slice, index_buffer_slice)) =
+            mesh_allocator.mesh_vertex_and_index_slices(&mesh_asset_id)
+        else {
             return RenderCommandResult::Skip;
         };
 
@@ -4729,8 +4731,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
                 index_format,
                 count,
             } => {
-                let Some(index_buffer_slice) = mesh_allocator.mesh_index_slice(&mesh_asset_id)
-                else {
+                let Some(index_buffer_slice) = index_buffer_slice else {
                     return RenderCommandResult::Skip;
                 };
 
